@@ -14,14 +14,19 @@
 
 from __future__ import annotations
 
-import httpx
-from typing import List, Dict, Any, Optional
+import requests
 import logging
+from typing import List, Dict, Any, Optional
+from urllib.parse import urljoin
+
+# Import anyio to run synchronous requests in a thread pool,
+# making the client non-blocking and compatible with the ADK's async environment.
+import anyio
 
 logger = logging.getLogger('google_adk.' + __name__)
 
 class OpenMemoryClient:
-    """HTTP client for OpenMemory backend"""
+    """HTTP client for OpenMemory backend using the existing 'requests' library."""
     
     def __init__(
         self,
@@ -29,14 +34,12 @@ class OpenMemoryClient:
         api_key: str = None,
         timeout: float = 30.0
     ):
-        self.base_url = base_url
+        self.base_url = base_url.rstrip('/') if base_url else ''
         self.api_key = api_key
         self.timeout = timeout
-        self.client = httpx.AsyncClient(
-            base_url=self.base_url,
-            timeout=timeout,
-            headers=self._get_headers()
-        )
+        # requests uses a Session object for connection pooling, similar to httpx.
+        self.session = requests.Session()
+        self.session.headers.update(self._get_headers())
     
     def _get_headers(self) -> Dict[str, str]:
         headers = {
@@ -47,10 +50,18 @@ class OpenMemoryClient:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
     
+    def _full_url(self, path: str) -> str:
+        """Constructs the full URL from base_url and path."""
+        return urljoin(self.base_url + '/', path.lstrip('/'))
+
     async def health_check(self) -> bool:
         """Check if OpenMemory server is healthy"""
         try:
-            resp = await self.client.get("/health")
+            resp = await anyio.to_thread.run_sync(
+                self.session.get,
+                self._full_url("/health"),
+                timeout=self.timeout
+            )
             return resp.status_code == 200
         except Exception as e:
             logger.error(f"Health check failed: {e}")
@@ -72,7 +83,12 @@ class OpenMemoryClient:
             "tags": tags or [],
             "metadata": metadata or {}
         }
-        resp = await self.client.post("/memory/add", json=payload)
+        resp = await anyio.to_thread.run_sync(
+            self.session.post,
+            self._full_url("/memory/add"),
+            json=payload,
+            timeout=self.timeout
+        )
         resp.raise_for_status()
         data = resp.json()
         return data.get("id")
@@ -95,16 +111,24 @@ class OpenMemoryClient:
         if sectors:
             payload["sectors"] = sectors
         
-        resp = await self.client.post("/memory/query", json=payload)
+        resp = await anyio.to_thread.run_sync(
+            self.session.post,
+            self._full_url("/memory/query"),
+            json=payload,
+            timeout=self.timeout
+        )
         resp.raise_for_status()
         data = resp.json()
         return data.get("memories", [])
     
     async def get_memory(self, memory_id: str, user_id: str) -> Optional[Dict]:
         """Get a specific memory"""
-        resp = await self.client.get(
-            f"/memory/{memory_id}",
-            params={"user_id": user_id}
+        params = {"user_id": user_id}
+        resp = await anyio.to_thread.run_sync(
+            self.session.get,
+            self._full_url(f"/memory/{memory_id}"),
+            params=params,
+            timeout=self.timeout
         )
         if resp.status_code == 404:
             return None
@@ -122,15 +146,23 @@ class OpenMemoryClient:
             "user_id": user_id,
             "boost": boost
         }
-        resp = await self.client.post(f"/memory/{memory_id}/reinforce", json=payload)
+        resp = await anyio.to_thread.run_sync(
+            self.session.post,
+            self._full_url(f"/memory/{memory_id}/reinforce"),
+            json=payload,
+            timeout=self.timeout
+        )
         resp.raise_for_status()
         return True
     
     async def delete_memory(self, memory_id: str, user_id: str) -> bool:
         """Delete a memory"""
-        resp = await self.client.delete(
-            f"/memory/{memory_id}",
-            params={"user_id": user_id}
+        params = {"user_id": user_id}
+        resp = await anyio.to_thread.run_sync(
+            self.session.delete,
+            self._full_url(f"/memory/{memory_id}"),
+            params=params,
+            timeout=self.timeout
         )
         resp.raise_for_status()
         return True
@@ -151,14 +183,23 @@ class OpenMemoryClient:
         if sector:
             params["sector"] = sector
         
-        resp = await self.client.get("/memory/list", params=params)
+        resp = await anyio.to_thread.run_sync(
+            self.session.get,
+            self._full_url("/memory/list"),
+            params=params,
+            timeout=self.timeout
+        )
         resp.raise_for_status()
         data = resp.json()
         return data.get("memories", [])
     
     async def get_user_summary(self, user_id: str) -> Optional[Dict]:
         """Get user memory summary"""
-        resp = await self.client.get(f"/users/{user_id}/summary")
+        resp = await anyio.to_thread.run_sync(
+            self.session.get,
+            self._full_url(f"/users/{user_id}/summary"),
+            timeout=self.timeout
+        )
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
@@ -166,4 +207,5 @@ class OpenMemoryClient:
     
     async def close(self):
         """Close HTTP client"""
-        await self.client.aclose()
+        # Close the requests session to release resources
+        await anyio.to_thread.run_sync(self.session.close)
